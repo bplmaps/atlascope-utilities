@@ -4,14 +4,18 @@ import argparse
 import requests
 import os
 import json
+import copy
 import subprocess
 from osgeo import gdal
 import shapely as geom
+from shapely.geometry import Polygon, MultiPolygon
+from pyproj import Geod
 import pandas as pd
 import numpy as np
 import geopandas as gpd
 from pyproj import Transformer
 from os import path
+from functools import partial
 import traceback
 import glob
 import csv
@@ -25,12 +29,16 @@ import csv
 #########################################
 
 parser = argparse.ArgumentParser(description='Tools to help in the process of geotransforming urban atlases.')
-parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz}', type=str, 
+parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz, write-extents, write-wasabi}', type=str, 
                     help='steps to execute (default: download-inputs)', default='download-inputs', dest='step')
-parser.add_argument('--identifier', type=str, 
+parser.add_argument('-id', '--identifier', type=str, 
                     help='commonwealth id', dest='identifier')
-
 args = parser.parse_args()
+
+def proceed(nextFunction, *args, **kwargs):
+    choice = input(f"Do you want to proceed to {nextFunction.__name__}? (y/n): ").strip().lower()
+    if choice == "y":
+        nextFunction(*args, **kwargs)
 
 #########################################
 #####                               #####
@@ -50,9 +58,7 @@ def downloadInputs(identifier):
     # download each map in the manifest
     # and save as .json file
 
-    print(" ")
-    print(f"Beginning to download {len((allmapsManifest)['items'])} annotations...")
-    print(" ")
+    print(f"\nBeginning to download {len((allmapsManifest)['items'])} annotations...\n")
     for item in allmapsManifest['items']:
         allmapsMapURL = item['id']
         print(f'⤵️ Downloading annotation {allmapsMapURL}')
@@ -67,7 +73,7 @@ def downloadInputs(identifier):
     for item in allmapsManifest["items"]:
         imgManifest = item["target"]["source"]["id"]
         imgID = imgManifest.split("commonwealth:")[1][0:9]
-        imgURL=f"https://curator.digitalcommonwealth.org/api/filestreams/image/commonwealth:{imgID}?show_primary_url=true"      
+        imgURL=f"https://curator.digitalcommonwealth.org/api/filestreams/image/commonwealth:{imgID}?show_primary_url=true"
         imgFile = f'./tmp/img/{imgID}.tif'
         if os.path.isfile(imgFile) == True:
             print(f'⏭️ Skipping {imgFile}, already exists...')
@@ -82,7 +88,7 @@ def downloadInputs(identifier):
 
     print("✅   All images downloaded!")
     
-    # create template tileJSON file
+    # create tileset.json template
 
     print("Creating template `tileset.json` file...")
 
@@ -91,9 +97,9 @@ def downloadInputs(identifier):
     tileset.write(json.dumps(template, indent=2))
     tileset.close()
 
-    print("✅   Template `tileset.json` file created in `output` directory!")
-    print("You can now proceed to the `allmaps-transform` step.")
-    print(" ")
+    print("✅   Template `tileset.json` file created in `output` directory!\n")
+
+    proceed(allmapsTransform, identifier)
 
 #########################################
 #####                               #####
@@ -103,32 +109,12 @@ def downloadInputs(identifier):
 #####                               #####
 #########################################
 
-def allmapsTransform():
+def allmapsTransform(identifier):
     
     # define path variables and lists for error handling
 
     path = "./tmp/annotations/"
     outPath = path+"transformed/"
-    invalid = []
-    invalidIDs = []
-
-    # re-download annotations if error files exist
-
-    errorFiles = ["tmp/errors/invalidMasks.csv", "tmp/errors/invalidPoints.csv"]
-    for e in errorFiles:
-        errorFileExists = os.path.isfile(e)
-        if errorFileExists == True:
-            with open(e, 'r') as file:
-                reader = csv.reader(file)
-                next(reader)
-                for r in reader:
-                    mapURL = f'https://annotations.allmaps.org/maps/{r[1]}'
-                    print(f'⤵️ Re-downloading annotation {mapURL}')
-                    annoRequest = requests.get(mapURL, stream=True)
-                    allmapsAnnotation = annoRequest.json()               
-                    with open(f'./tmp/annotations/{r[1]}.json', 'w') as f:
-                        json.dump(allmapsAnnotation, f)
-
 
     # loop through `path` and 
     # transform each JSON into GeoJSON
@@ -146,8 +132,7 @@ def allmapsTransform():
                 print(f'⤵️ Transforming {f} into a geojson...')
                 name = os.path.splitext(f)[0]+'-transformed.geojson'
                 footprint = open(outPath+name, "w")
-                cmd = ["allmaps", "transform", "resource-mask", f]  # use this to transform strictly from annotation
-                # cmd = ["allmaps", "transform", "--transformation-type", "thinPlateSpline", "resource-mask", f]  # use this for TPS
+                cmd = ["allmaps", "transform", "resource-mask", f]
                 subprocess.run(cmd, cwd=path, stdout=footprint)
                 plateSchema = {"geometry": "Polygon", "properties": {"imageId": "str"}}
                 
@@ -158,72 +143,80 @@ def allmapsTransform():
                     uri = response['_allmaps']['id'][-16:]
                     gdf.to_file(outPath+name, driver="GeoJSON", schema=plateSchema)
                 except:
-                    invalid.append(f'https://editor.allmaps.org/#/mask?url={uri}/info.json')
-                    invalidIDs.append(mapId)
+                    print("Someting went wrong!")
 
             # save geojson to file
-
-    if (invalid):
-        print(" ")
-        print("‼️   Errors were encountered. Fix the following.")
-        print("‼️   Hold down `command` and double-click the links to open them in your browser.")
-        print("‼️   When you're done, rerun this step.")
-        print(" ")
-        if os.path.exists("tmp/errors") == False:
-            os.mkdir("tmp/errors")
-        pd.set_option('display.max_colwidth', None)
-        
-        if not invalid:
-            pass
-        else:
-            maskData = {'Allmaps Map ID': invalidIDs, 'Fix Bad Masks': invalid}
-            maskDf = pd.DataFrame(data=maskData)
-            print("Fix Bad Masks")
-            print(" ")
-            print(maskDf)
-            print(" ")
-            maskDf.to_csv("tmp/errors/invalidMasks.csv")
         
     # merge, dissolve, specify precision
 
-    else:
-        print("✅   All pixel masks transformed!\n")
-        print("Generating `plates.geojson` file...\n")
+    print("✅   All pixel masks transformed!\n")
+    print("Generating `plates.geojson` file...\n")
 
 
-        # merge masks using geopandas
+    # merge masks using geopandas
 
-        masks = glob.iglob(outPath+'*.geojson')
-        plates = gpd.pd.concat([gpd.read_file(mask) for mask in masks])
-        fields = ['identifier', 'name', 'allmapsMapID', 'digitalCollectionsPermalinkPlate']
-        plates[fields] = ''
-        polySchema = {"geometry": "Polygon", "properties": {"imageId": "str", "identifier": "str", "name": "str", "allmapsMapID": "str", "digitalCollectionsPermalinkPlate": "str"}}
-        multipolySchema = {"geometry": "MultiPolygon", "properties": {"imageId": "str", "identifier": "str", "name": "str", "allmapsMapID": "str", "digitalCollectionsPermalinkPlate": "str"}}
-        plates.to_file("output/plates.geojson", driver="GeoJSON", schema=polySchema)
+    masks = glob.iglob(outPath+'*.geojson')
+    plates = gpd.pd.concat([gpd.read_file(mask) for mask in masks])
+    fields = ['identifier', 'name', 'allmapsMapID', 'digitalCollectionsPermalinkPlate']
+    plates[fields] = ''
+    polySchema = {"geometry": "Polygon", "properties": {"imageId": "str", "identifier": "str", "name": "str", "allmapsMapID": "str", "digitalCollectionsPermalinkPlate": "str"}}
+    multipolySchema = {"geometry": "MultiPolygon", "properties": {"imageId": "str", "identifier": "str", "name": "str", "allmapsMapID": "str", "digitalCollectionsPermalinkPlate": "str"}}
+    plates.to_file("output/plates.geojson", driver="GeoJSON", schema=polySchema)
 
-        # dissolve plates file and
-        # save according to geometry type
-       
-        try:
-            diss = plates.dissolve()
-            multiPolyCheck = 'MultiPolygon' in diss['geometry'].geom_type.values
-            if multiPolyCheck == True:
-                diss.to_file("tmp/plates-dissolved.geojson", driver="GeoJSON", schema=multipolySchema)
-            else:
-                diss.to_file("tmp/plates-dissolved.geojson", driver="GeoJSON", schema=polySchema)
-            if os.path.exists("tmp/errors") == True:
-                print("You can delete the `tmp/errors` directory.\n")
-            print("✅   All `plates` files have been created!\n")
-            print("You can now proceed to the `warp-plates` step.\n")
-        except RuntimeError as e:
-            print(e)
-        
-        # trim to 4 decimal pts
+    # dissolve plates file and
+    # save according to geometry type
+    
+    try:
+        diss = plates.dissolve()
+        multiPolyCheck = 'MultiPolygon' in diss['geometry'].geom_type.values
+        if multiPolyCheck == True:
+            diss.to_file("tmp/plates-dissolved.geojson", driver="GeoJSON", schema=multipolySchema)
+        else:
+            diss.to_file("tmp/plates-dissolved.geojson", driver="GeoJSON", schema=polySchema)
+        if os.path.exists("tmp/errors") == True:
+            print("You can delete the `tmp/errors` directory.\n")
+        print("✅   All `plates` files have been created!\n")
+        print("You can now proceed to the `warp-plates` step.\n")
+    except RuntimeError as e:
+        print(e)
+    
+    # trim to 4 decimal pts
 
-        out=open("plates-precise.geojson", "w")
-        cmd=["mapshaper", "plates-dissolved.geojson", "-o", "precision=0.0001", "plates-precise.geojson"]
-        subprocess.run(cmd, cwd="tmp/", stdout=out)
-    return
+    out=open("plates-precise.geojson", "w")
+    cmd=["mapshaper", "plates-dissolved.geojson", "-o", "precision=0.0001", "plates-precise.geojson"]
+    subprocess.run(cmd, cwd="tmp/", stdout=out)
+
+    # populate tileset with appropriate metadata
+
+    with open('tmp/plates-precise.geojson') as f:
+        d = json.load(f)
+        coords=d['features'][0]['geometry']['coordinates']
+
+    geom=MultiPolygon([Polygon(ring[0]) for ring in coords]) if len(coords) > 1 else Polygon(coords[0])
+
+
+    gdf = gpd.GeoDataFrame(
+        geometry=[geom],
+        crs="EPSG:4326"
+    )
+
+    template = requests.get("https://raw.githubusercontent.com/bplmaps/atlascope-utilities/master/modern-workflow/template.json")
+    data = template.json()
+    ark_id = os.path.basename(os.getcwd())
+
+    if identifier:
+        manifest=f"https://www.digitalcommonwealth.org/search/{identifier}/manifest.json"
+        metadata = requests.get(manifest).json()
+        data['description'] = f"{metadata['label']} ({metadata['metadata'][2]['value']}, {metadata['metadata'][1]['value']})"
+
+    data['bounds'] = gdf.total_bounds.tolist()
+    data['tiles'] = [f"https://s3.us-east-2.wasabisys.com/urbanatlases/{ark_id}/tiles/{{z}}/{{x}}/{{y}}.png"]
+    data['data'] = [f"https://s3.us-east-2.wasabisys.com/urbanatlases/{ark_id}/plates.geojson"]
+
+    with open("output/tileset.json", "w") as f:
+        json.dump(data, f, indent=4)
+    
+    proceed(warpPlates)
 
 #########################################
 #####                               #####
@@ -235,7 +228,6 @@ def allmapsTransform():
 
 def warpPlates():
 
-    # create empty lists for error handling and
     # set transformation and path variables
 
     gdal.UseExceptions()
@@ -251,7 +243,6 @@ def warpPlates():
 
             print(f'🏔   Registering GCPs from annotation...')
             annotation = json.load(open(path+file))
-            # print(annotation)
             commonwealthUrl = annotation['target']['source']['partOf'][0]['id']
             commId = (commonwealthUrl[-9:])
             
@@ -296,22 +287,29 @@ def warpPlates():
             # execute
 
             cutline = f'./tmp/annotations/transformed/{mapId}-transformed.geojson'
+            
+            # calc area to dynamically set x/yres
+            with open(cutline) as f:
+                features = json.load(f)["features"]
+            polygon = Polygon(features[0]["geometry"]["coordinates"][0])
+            geod = Geod(ellps="WGS84")
+            poly_area = geod.geometry_area_perimeter(polygon)[0]
+
             warpOptions = gdal.WarpOptions(
                                     format='GTiff',
                                     copyMetadata=True,
                                     multithread=True,
                                     dstSRS="EPSG:3857",
                                     creationOptions=['COMPRESS=LZW', 'BIGTIFF=YES'],
-                                    polynomialOrder=1,  # comment this out for TPS
+                                    polynomialOrder=1,
                                     resampleAlg='cubic',
                                     dstAlpha=True,
                                     dstNodata=0,
-                                    xRes=0.1,
-                                    yRes=0.1,
+                                    xRes=0.1 if poly_area < 50000000 else 0.3,
+                                    yRes=0.1 if poly_area < 50000000 else 0.3,
                                     targetAlignedPixels=True,
                                     cutlineDSName=cutline,
                                     cropToCutline=True,
-                                    # tps=True    # comment this out for polynomial
                                     )
             warpedPlate = f'./tmp/warped/{mapId}-warped.tif'
             isFile = os.path.isfile(warpedPlate)
@@ -326,6 +324,8 @@ def warpPlates():
 
                 print(f'🚮   Deleting temporary translate file for {mapId}.json')
                 os.remove(f'./tmp/img/{mapId}-translated.tif')
+    
+    proceed(mosaicPlates)
 
 #########################################
 #####                               #####
@@ -380,6 +380,8 @@ def mosaicPlates():
 
         print('🎉 Completed creating the VRT. You can now run the final command, `create-xyz`!')
 
+        proceed(createXYZ)
+
     return
 
 #########################################
@@ -406,6 +408,81 @@ def createXYZ():
     print('🎉 XYZ tiles have been created. All files are in the `output` directory, ready to be ingested into Atlascope!')
 
     return
+
+#########################################
+#####                               #####
+#####    STEP 6: `writeToExtents`   #####
+#####     to update extent file     #####
+#####       in metadata repo        #####
+#####                               #####
+#########################################
+
+def writeToExtents(url):
+
+    # we'll load from and write to this path -- be careful!
+    # because this is our GitHub repository,
+    # changes can be rolled back by discarding from git/GitHub Desktop
+
+    extentsPath="/Users/geoprocessing/Documents/GitHub/lmec-digital-library-metadata/atlascope/atlascope-boston/boston-volume-extents.geojson"
+
+    with open(extentsPath) as f:
+        data = json.load(f)
+
+    template=copy.deepcopy(data['features'][0])
+    data['features'].insert(0,template)
+
+    # update properties
+
+    with open('output/tileset.json') as f:
+        tileset = json.load(f)
+
+    newAtlas=data['features'][0]['properties']
+
+    newAtlas['identifier'] = f"ark:/76611/{tileset['tiles'][0][48:57]}"
+    newAtlas['publisherShort'] = tileset['description'][tileset['description'].find("(")+1:-7]
+    newAtlas['year'] = tileset['description'][-5:-1]
+    newAtlas['bibliographicEntry'] = f"_{tileset['description'].split("(")[0].strip()}_ ({tileset['description'].split("(")[1]}"
+    newAtlas['source'] = { "type": "tilejson", "url": f"https://s3.us-east-2.wasabisys.com/urbanatlases/{tileset['tiles'][0][48:57]}/tileset.json"}
+    newAtlas['catalogPermalink'] = f"https://collections.leventhalmap.org/search/{url}"
+    newAtlas['heldBy'] = [ "" ]
+    newAtlas['sponsors'] = [ "" ]
+
+    # update geometry
+
+    with open('tmp/plates-precise.geojson') as f:
+        d = json.load(f)
+        geom=d['features'][0]['geometry']
+
+    data['features'][0]['geometry'] = geom
+
+    with open(extentsPath, "w") as f:
+        json.dump(data, f)
+
+#########################################
+#####                               #####
+#####    STEP 7: `writeToWasabi`    #####
+#####    to copy `output` contents  #####
+#####       to Wasabi bucket        #####
+#####                               #####
+#########################################
+
+def writeToWasabi():
+
+    id=os.getcwd()[os.getcwd().find("atlases/"):].replace("atlases/","").strip()
+
+    os.environ["AWS_MAX_CONCURRENT_REQUESTS"] = "20"
+    os.environ["AWS_S3_MAX_CONCURRENT_REQUESTS"] = "20"
+
+    cmd = [
+        "aws", "s3", "sync",
+        "output/",
+        f"s3://urbanatlases/{id}/",
+        "--endpoint-url", "https://s3.us-east-2.wasabisys.com",
+        "--region", "us-east-2",
+    ]
+
+    subprocess.run(cmd, check=True)
+
 
 #########################################
 #####                               #####
@@ -449,12 +526,16 @@ if __name__ == "__main__":
     if args.step == 'download-inputs':
         downloadInputs(args.identifier)
     elif args.step == 'allmaps-transform':
-        allmapsTransform()
+        allmapsTransform(args.identifier)
     elif args.step == 'warp-plates':
         warpPlates()
     elif args.step == 'mosaic-plates':
         mosaicPlates()
     elif args.step =='create-xyz':
         createXYZ()
+    elif args.step =='write-extents':
+        writeToExtents(args.identifier)
+    elif args.step =='write-wasabi':
+        writeToWasabi()
     else:
         print("ERROR: Step not recognized")

@@ -35,9 +35,9 @@ def downloadImage(imageService, imgFile):
     for y in range(0, height, size):
         for x in range(0, width, size):
             w, h = min(size, width - x), min(size, height - y)
-            tile = get(f'{imageService}/{x},{y},{w},{h}/{w},/0/default.jpg')
-            gdal.FileFromMemBuffer('/vsimem/tile.jpg', tile.content)
-            source = gdal.Open('/vsimem/tile.jpg')
+            tile = get(f'{imageService}/{x},{y},{w},{h}/{w},/0/default.tif')
+            gdal.FileFromMemBuffer('/vsimem/tile.tif', tile.content)
+            source = gdal.Open('/vsimem/tile.tif')
             if (source.RasterXSize, source.RasterYSize) != (w, h):
                 raise RuntimeError(f'Tile at {x},{y} came back {source.RasterXSize}x{source.RasterYSize}, expected {w}x{h}')
             for band in (1, 2, 3):

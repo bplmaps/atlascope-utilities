@@ -266,6 +266,21 @@ def warpPlates():
             # 	readableBand = band.ReadAsArray()
             # 	readableBand[np.where(readableBand == 0)] = 1
 
+            # follow the transformation chosen in Allmaps (the same one allmaps-transform uses for the cutline):
+            # thin plate spline, or first-order polynomial. Any other choice (Helmert, projective, higher-order
+            # polynomial) is not supported here: warn and warp as first-order polynomial, as before.
+            transformation = annotation['body'].get('transformation', {})
+            transformationType = transformation.get('type')
+            if transformationType == 'thinPlateSpline':
+                transformationOptions = {'tps': True}
+            else:
+                if transformationType not in (None, 'polynomial') or transformation.get('options', {}).get('order', 1) != 1:
+                    chosen = transformationType if transformationType != 'polynomial' else f'polynomial of order {transformation["options"]["order"]}'
+                    print(f'⚠️   {file}: the Allmaps transformation "{chosen}" is not supported, using a first-order polynomial instead. Switch this map to polynomial or thin plate spline in Allmaps for a matching result.')
+                # name the method: GDAL 3.11+ otherwise fits a homography when there are only 4 or 5 GCPs
+                transformationOptions = {'polynomialOrder': 1,
+                                         'transformerOptions': ['SRC_METHOD=GCP_POLYNOMIAL']}
+
             # set variables for GDAL translate and
             # execute
 
@@ -301,7 +316,7 @@ def warpPlates():
                                     multithread=True,
                                     dstSRS="EPSG:3857",
                                     creationOptions=['COMPRESS=LZW', 'BIGTIFF=YES'],
-                                    polynomialOrder=1,
+                                    **transformationOptions,
                                     resampleAlg='cubic',
                                     dstAlpha=True,
                                     dstNodata=0,

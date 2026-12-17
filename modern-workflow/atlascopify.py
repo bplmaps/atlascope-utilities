@@ -276,7 +276,7 @@ def warpPlates():
             else:
                 if transformationType not in (None, 'polynomial') or transformation.get('options', {}).get('order', 1) != 1:
                     chosen = transformationType if transformationType != 'polynomial' else f'polynomial of order {transformation["options"]["order"]}'
-                    print(f'⚠️   {file}: the Allmaps transformation "{chosen}" is not supported, using a first-order polynomial instead. Switch this map to polynomial or thin plate spline in Allmaps for a matching result.')
+                    print(f'⚠️   {file}: the Allmaps transformation "{chosen}" does not have an exact match in the gdal transformation library. The transformation will be executed as a first-order polynomial, which may not match the Allmaps transformation. Switch this map to polynomial or thin plate spline in Allmaps for a matching result.')
                 # name the method: GDAL 3.11+ otherwise fits a homography when there are only 4 or 5 GCPs
                 transformationOptions = {'polynomialOrder': 1,
                                          'transformerOptions': ['SRC_METHOD=GCP_POLYNOMIAL']}

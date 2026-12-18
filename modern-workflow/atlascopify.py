@@ -130,9 +130,53 @@ class Harvard(SourceRepository):
         os.replace(part, imgFile)
 
 
+class LibraryOfCongress(SourceRepository):
+
+    # identifiers are the part of a LOC IIIF image service ID after "service:",
+    # e.g. gmd:gmd376m:g3764m:g3764cm:g037111887:03711_1887-0001
+    # (https://tile.loc.gov/image-services/iiif/service:<identifier>)
+
+    def imageService(self, identifier):
+        return f'https://tile.loc.gov/image-services/iiif/service:{identifier}'
+
+    def annotationURLs(self, identifier):
+        # Allmaps names an image by the first 16 characters of the SHA-1 of its IIIF URL
+        imageHash = hashlib.sha1(self.imageService(identifier).encode()).hexdigest()[:16]
+        return [item['id'] for item in get(f'https://annotations.allmaps.org/images/{imageHash}').json()['items']]
+
+    def serviceId(self, annotation):
+        return annotation['target']['source']['id'].rstrip('/').split('service:')[1]
+
+    def imageId(self, annotation):
+        return self.serviceId(annotation).replace(':', '-')
+
+    def downloadImage(self, annotation, imgFile):
+        # the uncompressed master TIFF
+        master = 'https://tile.loc.gov/storage-services/master/' + self.serviceId(annotation).replace(':', '/') + '.tif'
+        part = imgFile + '.part'
+        with get(master, stream=True) as response, open(part, 'wb') as fd:
+            for chunk in response.iter_content(chunk_size=1 << 20):
+                fd.write(chunk)
+        os.replace(part, imgFile)
+
+    def description(self, identifier):
+        # Allmaps copies the item's title into each annotation (`partOf` the canvas, then the manifest),
+        # so the downloaded annotations are enough; the date is not in them
+        for file in sorted(glob.glob('./tmp/annotations/*.json')):
+            with open(file) as f:
+                annotation = json.load(f)
+            for canvas in annotation['target']['source'].get('partOf', []):
+                for manifest in canvas.get('partOf', []):
+                    for labels in manifest.get('label', {}).values():
+                        if labels:
+                            return labels[0].rstrip('.')
+        return None
+
+
 SOURCE_REPOSITORIES = {
     'digitalcommonwealth': DigitalCommonwealth,
     'harvard': Harvard,
+    'loc': LibraryOfCongress,
 }
 
 #########################################

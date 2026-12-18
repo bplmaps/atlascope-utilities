@@ -76,3 +76,22 @@ atlascopify.py --step warp-plates ## warp plates
 atlascopify.py --step mosaic-plates ## mosaic plates
 atlascopify.py --step create-xyz ## create xyz tiles
 ```
+
+### Source repositories
+
+By default, `download-inputs` fetches items from Digital Commonwealth. To fetch from another repository, pass `--sourceRepository` along with that repository's identifier:
+
+```sh
+atlascopify.py --sourceRepository harvard --identifier drs:3764714 ## Harvard Library image ID
+atlascopify.py --sourceRepository loc --identifier gmd:gmd376m:g3764m:g3764cm:g037111887:03711_1887-0001 ## Library of Congress IIIF service ID
+```
+
+| `--sourceRepository` | Identifier | Notes |
+| --- | --- | --- |
+| `digitalcommonwealth` (default) | `commonwealth:abc123xyz` | |
+| `harvard` | Harvard image ID, e.g. `drs:3764714` | Full-size image is assembled from IIIF tiles; `tileset.json` description must be filled in by hand |
+| `loc` | Library of Congress IIIF service ID (the part after `service:` in the image URL), e.g. `gmd:gmd376m:g3764m:g3764cm:g037111887:03711_1887-0001` | Downloads the master TIFF; `tileset.json` description is the item title from the Allmaps annotation (no date) |
+
+The remaining steps run the same way whatever the source, since `download-inputs` records which image each annotation belongs to in `tmp/image-index.json`. If you pass `--identifier` to `allmaps-transform` to fill in the tileset description, pass the same `--sourceRepository` too.
+
+To add a repository, subclass `SourceRepository` in `atlascopify.py` and add it to `SOURCE_REPOSITORIES`.

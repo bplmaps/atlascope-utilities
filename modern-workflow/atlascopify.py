@@ -19,6 +19,165 @@ from functools import partial
 import traceback
 import glob
 import csv
+import hashlib
+
+#########################################
+#####                               #####
+#####    SOURCE REPOSITORIES:       #####
+#####    where annotations and      #####
+#####    images are fetched from    #####
+#####                               #####
+#########################################
+
+# Everything that depends on which repository an atlas comes from
+# lives in one of these classes. To support a new repository,
+# subclass `SourceRepository` and add it to `SOURCE_REPOSITORIES`.
+
+TEMPLATE_URL = "https://raw.githubusercontent.com/bplmaps/atlascope-utilities/master/modern-workflow/template.json"
+
+# maps each annotation (by Allmaps map ID) to the image file it warps;
+# written by `download-inputs` and read by `warp-plates`
+IMAGE_INDEX = "./tmp/image-index.json"
+
+
+def get(url, **kwargs):
+    response = requests.get(url, timeout=600, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+class SourceRepository:
+
+    def annotationURLs(self, identifier):
+        """Return the Allmaps annotation URLs for the item `identifier`."""
+        raise NotImplementedError
+
+    def imageId(self, annotation):
+        """Return a short, filename-safe ID for the image an annotation georeferences."""
+        raise NotImplementedError
+
+    def downloadImage(self, annotation, imgFile):
+        """Save the full-size image an annotation georeferences to `imgFile` as a TIFF."""
+        raise NotImplementedError
+
+    def description(self, identifier):
+        """Return the `description` for tileset.json, or None if this repository can't supply one."""
+        return None
+
+
+class DigitalCommonwealth(SourceRepository):
+
+    def annotationURLs(self, identifier):
+        manifest = get(f'https://annotations.allmaps.org/?url=https://www.digitalcommonwealth.org/search/{identifier}/manifest.json').json()
+        return [item['id'] for item in manifest['items']]
+
+    def imageId(self, annotation):
+        return annotation["target"]["source"]["id"].split("commonwealth:")[1][0:9]
+
+    def downloadImage(self, annotation, imgFile):
+        imgID = self.imageId(annotation)
+        response = get(f"https://curator.digitalcommonwealth.org/api/filestreams/image/commonwealth:{imgID}?show_primary_url=true").json()
+        img = get(response['file_set']['image_primary_url'], stream=True)
+        with open(imgFile, 'wb') as fd:
+            for chunk in img.iter_content(chunk_size=128):
+                fd.write(chunk)
+
+    def description(self, identifier):
+        metadata = get(f"https://www.digitalcommonwealth.org/search/{identifier}/manifest.json").json()
+        return f"{metadata['label']} ({metadata['metadata'][2]['value']}, {metadata['metadata'][1]['value']})"
+
+
+class Harvard(SourceRepository):
+
+    # identifiers are Harvard image IDs, e.g. drs:3764714
+
+    def imageService(self, identifier):
+        return f'https://mps.lib.harvard.edu/assets/images/{identifier}'
+
+    def annotationURLs(self, identifier):
+        # Allmaps names an image by the first 16 characters of the SHA-1 of its IIIF URL
+        imageHash = hashlib.sha1(self.imageService(identifier).encode()).hexdigest()[:16]
+        return [item['id'] for item in get(f'https://annotations.allmaps.org/images/{imageHash}').json()['items']]
+
+    def imageId(self, annotation):
+        return annotation['target']['source']['id'].rstrip('/').split('/')[-1].split(':')[-1]
+
+    def downloadImage(self, annotation, imgFile):
+        # the server shrinks a whole-image request to 5000 px on the long side, so the
+        # full size (which the annotation's pixel coordinates refer to) is assembled from tiles
+        gdal.UseExceptions()
+        imageService = annotation['target']['source']['id'].rstrip('/')
+        info = get(f'{imageService}/info.json').json()
+        width, height = info['width'], info['height']
+        size = info['tiles'][0]['width']
+        part = imgFile + '.part'
+        out = gdal.GetDriverByName('GTiff').Create(part, width, height, 3, gdal.GDT_Byte, ['COMPRESS=LZW'])
+        for y in range(0, height, size):
+            for x in range(0, width, size):
+                w, h = min(size, width - x), min(size, height - y)
+                tile = get(f'{imageService}/{x},{y},{w},{h}/{w},/0/default.tif')
+                gdal.FileFromMemBuffer('/vsimem/tile.tif', tile.content)
+                source = gdal.Open('/vsimem/tile.tif')
+                if (source.RasterXSize, source.RasterYSize) != (w, h):
+                    raise RuntimeError(f'Tile at {x},{y} came back {source.RasterXSize}x{source.RasterYSize}, expected {w}x{h}')
+                for band in (1, 2, 3):
+                    pixels = source.GetRasterBand(min(band, source.RasterCount)).ReadRaster()
+                    out.GetRasterBand(band).WriteRaster(x, y, w, h, pixels)
+                source = None
+                gdal.Unlink('/vsimem/tile.tif')
+            print(f'   rows {min(y + size, height)}/{height}')
+        out = None
+        os.replace(part, imgFile)
+
+
+class LibraryOfCongress(SourceRepository):
+
+    # identifiers are the part of a LOC IIIF image service ID after "service:",
+    # e.g. gmd:gmd376m:g3764m:g3764cm:g037111887:03711_1887-0001
+    # (https://tile.loc.gov/image-services/iiif/service:<identifier>)
+
+    def imageService(self, identifier):
+        return f'https://tile.loc.gov/image-services/iiif/service:{identifier}'
+
+    def annotationURLs(self, identifier):
+        # Allmaps names an image by the first 16 characters of the SHA-1 of its IIIF URL
+        imageHash = hashlib.sha1(self.imageService(identifier).encode()).hexdigest()[:16]
+        return [item['id'] for item in get(f'https://annotations.allmaps.org/images/{imageHash}').json()['items']]
+
+    def serviceId(self, annotation):
+        return annotation['target']['source']['id'].rstrip('/').split('service:')[1]
+
+    def imageId(self, annotation):
+        return self.serviceId(annotation).replace(':', '-')
+
+    def downloadImage(self, annotation, imgFile):
+        # the uncompressed master TIFF
+        master = 'https://tile.loc.gov/storage-services/master/' + self.serviceId(annotation).replace(':', '/') + '.tif'
+        part = imgFile + '.part'
+        with get(master, stream=True) as response, open(part, 'wb') as fd:
+            for chunk in response.iter_content(chunk_size=1 << 20):
+                fd.write(chunk)
+        os.replace(part, imgFile)
+
+    def description(self, identifier):
+        # Allmaps copies the item's title into each annotation (`partOf` the canvas, then the manifest),
+        # so the downloaded annotations are enough; the date is not in them
+        for file in sorted(glob.glob('./tmp/annotations/*.json')):
+            with open(file) as f:
+                annotation = json.load(f)
+            for canvas in annotation['target']['source'].get('partOf', []):
+                for manifest in canvas.get('partOf', []):
+                    for labels in manifest.get('label', {}).values():
+                        if labels:
+                            return labels[0].rstrip('.')
+        return None
+
+
+SOURCE_REPOSITORIES = {
+    'digitalcommonwealth': DigitalCommonwealth,
+    'harvard': Harvard,
+    'loc': LibraryOfCongress,
+}
 
 #########################################
 #####                               #####
@@ -29,10 +188,12 @@ import csv
 #########################################
 
 parser = argparse.ArgumentParser(description='Tools to help in the process of geotransforming urban atlases.')
-parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz, write-extents, write-wasabi}', type=str, 
+parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz, write-extents, write-wasabi}', type=str,
                     help='steps to execute (default: download-inputs)', default='download-inputs', dest='step')
-parser.add_argument('-id', '--identifier', type=str, 
-                    help='commonwealth id', dest='identifier')
+parser.add_argument('-id', '--identifier', type=str,
+                    help='item ID in the source repository, e.g. commonwealth:abc123xyz, or drs:3764714 for harvard', dest='identifier')
+parser.add_argument('--sourceRepository', type=str, choices=sorted(SOURCE_REPOSITORIES), default='digitalcommonwealth',
+                    help='repository the item comes from (default: digitalcommonwealth)', dest='sourceRepository')
 args = parser.parse_args()
 
 def proceed(nextFunction, *args, **kwargs):
@@ -48,58 +209,61 @@ def proceed(nextFunction, *args, **kwargs):
 #####                               #####
 #########################################
 
-def downloadInputs(identifier):
+def downloadInputs(identifier, source):
 
-    # get Allmaps manifest as JSON
-    # create empty list to hold image filenames
+    if not identifier:
+        print("ERROR: `download-inputs` needs an --identifier")
+        return
 
-    allmapsManifest = requests.get(f'https://annotations.allmaps.org/?url=https://www.digitalcommonwealth.org/search/{identifier}/manifest.json').json()
+    # get the Allmaps annotation URLs for this item
 
-    # download each map in the manifest
-    # and save as .json file
+    annotationURLs = source.annotationURLs(identifier)
 
-    print(f"\nBeginning to download {len((allmapsManifest)['items'])} annotations...\n")
-    for item in allmapsManifest['items']:
-        allmapsMapURL = item['id']
+    # download each annotation and save as .json file,
+    # noting which image each one georeferences
+
+    annotations = {}
+    print(f"\nBeginning to download {len(annotationURLs)} annotations...\n")
+    for allmapsMapURL in annotationURLs:
         print(f'⤵️ Downloading annotation {allmapsMapURL}')
-        allmapsAnnotation = requests.get(allmapsMapURL, stream=True).json()
-        with open(f'./tmp/annotations/{allmapsMapURL[-16:]}.json', 'w') as f:
+        mapId = allmapsMapURL[-16:]
+        allmapsAnnotation = get(allmapsMapURL).json()
+        with open(f'./tmp/annotations/{mapId}.json', 'w') as f:
             json.dump(allmapsAnnotation, f)
-    
+        annotations[mapId] = allmapsAnnotation
+
     print("✅   All annotations downloaded!")
 
     # download any images not present in directory
 
-    for item in allmapsManifest["items"]:
-        imgManifest = item["target"]["source"]["id"]
-        imgID = imgManifest.split("commonwealth:")[1][0:9]
-        imgURL=f"https://curator.digitalcommonwealth.org/api/filestreams/image/commonwealth:{imgID}?show_primary_url=true"
+    imageIndex = {}
+    for mapId, annotation in annotations.items():
+        imgID = source.imageId(annotation)
+        imageIndex[mapId] = imgID
         imgFile = f'./tmp/img/{imgID}.tif'
         if os.path.isfile(imgFile) == True:
             print(f'⏭️ Skipping {imgFile}, already exists...')
         else:
-            print(f'⤵️ Downloading image {imgManifest}')
-            imageRequest = requests.get(imgURL, stream=True)
-            response = imageRequest.json()
-            img = requests.get(response['file_set']['image_primary_url'])
-            with open(imgFile, 'wb') as fd:
-                for chunk in img.iter_content(chunk_size=128):
-                    fd.write(chunk)
+            print(f'⤵️ Downloading image {annotation["target"]["source"]["id"]}')
+            source.downloadImage(annotation, imgFile)
+
+    with open(IMAGE_INDEX, 'w') as f:
+        json.dump(imageIndex, f, indent=2)
 
     print("✅   All images downloaded!")
-    
+
     # create tileset.json template
 
     print("Creating template `tileset.json` file...")
 
-    template = requests.get("https://raw.githubusercontent.com/bplmaps/atlascope-utilities/master/modern-workflow/template.json").json()
+    template = get(TEMPLATE_URL).json()
     tileset = open('output/tileset.json', 'w+')
     tileset.write(json.dumps(template, indent=2))
     tileset.close()
 
     print("✅   Template `tileset.json` file created in `output` directory!\n")
 
-    proceed(allmapsTransform, identifier)
+    proceed(allmapsTransform, identifier, source)
 
 #########################################
 #####                               #####
@@ -109,7 +273,7 @@ def downloadInputs(identifier):
 #####                               #####
 #########################################
 
-def allmapsTransform(identifier):
+def allmapsTransform(identifier, source):
     
     # define path variables and lists for error handling
 
@@ -200,14 +364,15 @@ def allmapsTransform(identifier):
         crs="EPSG:4326"
     )
 
-    template = requests.get("https://raw.githubusercontent.com/bplmaps/atlascope-utilities/master/modern-workflow/template.json")
-    data = template.json()
+    data = get(TEMPLATE_URL).json()
     ark_id = os.path.basename(os.getcwd())
 
     if identifier:
-        manifest=f"https://www.digitalcommonwealth.org/search/{identifier}/manifest.json"
-        metadata = requests.get(manifest).json()
-        data['description'] = f"{metadata['label']} ({metadata['metadata'][2]['value']}, {metadata['metadata'][1]['value']})"
+        description = source.description(identifier)
+        if description:
+            data['description'] = description
+        else:
+            print("ℹ️  This source repository can't supply a description; fill in `description` in `output/tileset.json` by hand.")
 
     data['bounds'] = gdf.total_bounds.tolist()
     data['tiles'] = [f"https://s3.us-east-2.wasabisys.com/urbanatlases/{ark_id}/tiles/{{z}}/{{x}}/{{y}}.png"]
@@ -234,6 +399,15 @@ def warpPlates():
     transformer = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
     path="./tmp/annotations/"
 
+    # `download-inputs` records which image each annotation warps;
+    # directories downloaded before it did fall back to the
+    # last 9 characters of the annotation's `partOf` ID
+
+    imageIndex = {}
+    if os.path.isfile(IMAGE_INDEX):
+        with open(IMAGE_INDEX) as f:
+            imageIndex = json.load(f)
+
     # loop through annotations and
     # perform GDAL warp
 
@@ -243,9 +417,9 @@ def warpPlates():
 
             print(f'🏔   Registering GCPs from annotation...')
             annotation = json.load(open(path+file))
-            commonwealthUrl = annotation['target']['source']['partOf'][0]['id']
-            commId = (commonwealthUrl[-9:])
-            
+            mapId = os.path.splitext(file)[0]
+            imgID = imageIndex.get(mapId) or annotation['target']['source']['partOf'][0]['id'][-9:]
+
             # correlate pixel and spatial coordinates
             
             gcps = []
@@ -257,7 +431,7 @@ def warpPlates():
                     pixel = float(gcp['properties']['resourceCoords'][0])
                     g = gdal.GCP(xt, yt, 0, pixel, line)
                     gcps.append(g)
-            sourceImg = gdal.Open(f'./tmp/img/{commId}.tif')
+            sourceImg = gdal.Open(f'./tmp/img/{imgID}.tif')
             
             # # nearblack hack
 
@@ -289,8 +463,6 @@ def warpPlates():
                 GCPs=gcps,
                 outputSRS='EPSG:3857'
             )
-            
-            mapId = os.path.splitext(file)[0]
 
             gdal.Translate(
                 f'./tmp/img/{mapId}-translated.tif',
@@ -537,11 +709,12 @@ if __name__ == "__main__":
     # to ensure that the right subdirectories exist
 
     createDirectoryStructure()
+    source = SOURCE_REPOSITORIES[args.sourceRepository]()
 
     if args.step == 'download-inputs':
-        downloadInputs(args.identifier)
+        downloadInputs(args.identifier, source)
     elif args.step == 'allmaps-transform':
-        allmapsTransform(args.identifier)
+        allmapsTransform(args.identifier, source)
     elif args.step == 'warp-plates':
         warpPlates()
     elif args.step == 'mosaic-plates':

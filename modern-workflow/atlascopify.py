@@ -40,6 +40,18 @@ def proceed(nextFunction, *args, **kwargs):
     if choice == "y":
         nextFunction(*args, **kwargs)
 
+def writeGeoJSON(gdf, file, schema):
+
+    # pyogrio, the default writer since GeoPandas 1.0,
+    # has no schema option, so check the schema here
+
+    fields = list(schema["properties"])
+    if set(gdf.columns) != {*fields, "geometry"}:
+        raise ValueError(f"{file}: expected the columns {fields}, got {list(gdf.columns.drop('geometry'))}")
+    if not (gdf.geom_type == schema["geometry"]).all():
+        raise ValueError(f"{file}: expected only {schema['geometry']} shapes, got {sorted(set(gdf.geom_type))}")
+    gdf.astype({field: "string" for field in fields}).to_file(file, driver="GeoJSON")
+
 #########################################
 #####                               #####
 #####    STEP 1: `downloadInputs`   #####
@@ -141,7 +153,7 @@ def allmapsTransform(identifier):
                     request = requests.get(f'https://api.allmaps.org/maps/{mapId}')
                     response = request.json()
                     uri = response['_allmaps']['id'][-16:]
-                    gdf.to_file(outPath+name, driver="GeoJSON", schema=plateSchema)
+                    writeGeoJSON(gdf, outPath+name, plateSchema)
                 except:
                     print("Someting went wrong!")
 
@@ -161,7 +173,7 @@ def allmapsTransform(identifier):
     plates[fields] = ''
     polySchema = {"geometry": "Polygon", "properties": {"imageId": "str", "identifier": "str", "name": "str", "allmapsMapID": "str", "digitalCollectionsPermalinkPlate": "str"}}
     multipolySchema = {"geometry": "MultiPolygon", "properties": {"imageId": "str", "identifier": "str", "name": "str", "allmapsMapID": "str", "digitalCollectionsPermalinkPlate": "str"}}
-    plates.to_file("output/plates.geojson", driver="GeoJSON", schema=polySchema)
+    writeGeoJSON(plates, "output/plates.geojson", polySchema)
 
     # dissolve plates file and
     # save according to geometry type
@@ -170,9 +182,9 @@ def allmapsTransform(identifier):
         diss = plates.dissolve()
         multiPolyCheck = 'MultiPolygon' in diss['geometry'].geom_type.values
         if multiPolyCheck == True:
-            diss.to_file("tmp/plates-dissolved.geojson", driver="GeoJSON", schema=multipolySchema)
+            writeGeoJSON(diss, "tmp/plates-dissolved.geojson", multipolySchema)
         else:
-            diss.to_file("tmp/plates-dissolved.geojson", driver="GeoJSON", schema=polySchema)
+            writeGeoJSON(diss, "tmp/plates-dissolved.geojson", polySchema)
         if os.path.exists("tmp/errors") == True:
             print("You can delete the `tmp/errors` directory.\n")
         print("✅   All `plates` files have been created!\n")

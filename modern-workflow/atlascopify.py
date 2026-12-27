@@ -29,6 +29,8 @@ import csv
 #########################################
 
 parser = argparse.ArgumentParser(description='Tools to help in the process of geotransforming urban atlases.')
+parser.add_argument('--matchAllmapsFit', action='store_true',
+                    help='allmaps-transform and warp-plates: match the Allmaps placement more closely (default: off)', dest='matchAllmapsFit')
 parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz, write-extents, write-wasabi}', type=str, 
                     help='steps to execute (default: download-inputs)', default='download-inputs', dest='step')
 parser.add_argument('-id', '--identifier', type=str, 
@@ -133,6 +135,10 @@ def allmapsTransform(identifier):
                 name = os.path.splitext(f)[0]+'-transformed.geojson'
                 footprint = open(outPath+name, "w")
                 cmd = ["allmaps", "transform", "resource-mask", f]
+                # a thin plate spline bends the edges of the mask, but by default only the corners are transformed.
+                # With --matchAllmapsFit, add midpoints so that the cutline follows the bent edges.
+                if args.matchAllmapsFit and d['body'].get('transformation', {}).get('type') == 'thinPlateSpline':
+                    cmd[3:3] = ["--max-depth", "7", "--min-offset-ratio", "0.0002"]
                 subprocess.run(cmd, cwd=path, stdout=footprint)
                 plateSchema = {"geometry": "Polygon", "properties": {"imageId": "str"}}
                 
@@ -280,6 +286,16 @@ def warpPlates():
                 # name the method: GDAL 3.11+ otherwise fits a homography when there are only 4 or 5 GCPs
                 transformationOptions = {'polynomialOrder': 1,
                                          'transformerOptions': ['SRC_METHOD=GCP_POLYNOMIAL']}
+
+                # Allmaps fits from pixels to ground, but gdal warps with its own fit from ground to pixels. The two differ
+                # when the GCPs don't fit exactly. With --matchAllmapsFit, first move the GCPs to where the Allmaps fit puts them.
+                if args.matchAllmapsFit:
+                    pixels = np.array([(g.GCPPixel, g.GCPLine, 1) for g in gcps])
+                    ground = np.array([(g.GCPX, g.GCPY) for g in gcps])
+                    center = ground.mean(axis=0)
+                    coefficients = np.linalg.lstsq(pixels, ground - center, rcond=None)[0]
+                    for g, (x, y) in zip(gcps, pixels @ coefficients + center):
+                        g.GCPX, g.GCPY = float(x), float(y)
 
             # set variables for GDAL translate and
             # execute

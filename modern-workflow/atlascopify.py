@@ -188,7 +188,7 @@ SOURCE_REPOSITORIES = {
 #########################################
 
 parser = argparse.ArgumentParser(description='Tools to help in the process of geotransforming urban atlases.')
-parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz, write-extents, write-wasabi}', type=str,
+parser.add_argument('--step', metavar='{download-inputs, allmaps-transform, warp-plates, mosaic-plates, create-xyz, write-extents, write-wasabi}', type=str, 
                     help='steps to execute (default: download-inputs)', default='download-inputs', dest='step')
 parser.add_argument('-id', '--identifier', type=str,
                     help='item ID in the source repository, e.g. commonwealth:abc123xyz, or drs:3764714 for harvard', dest='identifier')
